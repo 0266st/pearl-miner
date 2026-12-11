@@ -411,10 +411,9 @@ void fused_gemm_128x256_scattered_kernel(
     const int ld_r0 = tid >> 2; /* 0..63 */
     const int ld_c16 = tid & 3; /* 0..3 */
 
+    /* Row offsets +64/+128/+192 preserve ((row >> 1) & 3), so smem_wr1..3 are
+     * compile-time constants (+4096 / +8192 / +12288) folded into LDGSTS! */
     const uint32_t smem_wr0 = smem_swizzle_offset(ld_r0, ld_c16);
-    const uint32_t smem_wr1 = smem_swizzle_offset(ld_r0 + 64, ld_c16);
-    const uint32_t smem_wr2 = smem_swizzle_offset(ld_r0 + 128, ld_c16);
-    const uint32_t smem_wr3 = smem_swizzle_offset(ld_r0 + 192, ld_c16);
 
     constexpr size_t stride_k = StepMajor ? static_cast<size_t>(R_RANK) : static_cast<size_t>(K_DIM);
     const size_t step_plane_A = static_cast<size_t>(full_M) * static_cast<size_t>(R_RANK);
@@ -423,38 +422,23 @@ void fused_gemm_128x256_scattered_kernel(
     const int g_row0 = cta_m * kBigCtaM + ld_r0;
     const int g_col0 = cta_n * kBigCtaN + ld_r0;
 
-    const int8_t* A_row0_base = d_A + static_cast<size_t>(g_row0) * stride_k + ld_c16 * 16;
-    const int8_t* A_row1_base = d_A + static_cast<size_t>(g_row0 + 64) * stride_k + ld_c16 * 16;
-    const int8_t* B_row0_base = d_B + static_cast<size_t>(g_col0) * stride_k + ld_c16 * 16;
-    const int8_t* B_row1_base = d_B + static_cast<size_t>(g_col0 + 64) * stride_k + ld_c16 * 16;
-    const int8_t* B_row2_base = d_B + static_cast<size_t>(g_col0 + 128) * stride_k + ld_c16 * 16;
-    const int8_t* B_row3_base = d_B + static_cast<size_t>(g_col0 + 192) * stride_k + ld_c16 * 16;
+    constexpr size_t kRow64Bytes = static_cast<size_t>(64) * stride_k;
+    const int8_t* ptr_A = d_A + static_cast<size_t>(g_row0) * stride_k + ld_c16 * 16;
+    const int8_t* ptr_B = d_B + static_cast<size_t>(g_col0) * stride_k + ld_c16 * 16;
 
-    auto load_stage = [&](int k_tile, int stage) {
-        size_t off_A, off_B;
-        if constexpr (StepMajor) {
-            const size_t s = static_cast<size_t>(k_tile >> 1);
-            const size_t k_in = static_cast<size_t>((k_tile & 1) * kCtaK);
-            off_A = s * step_plane_A + k_in;
-            off_B = s * step_plane_B + k_in;
-        } else {
-            const size_t k_off = static_cast<size_t>(k_tile) * kCtaK;
-            off_A = k_off;
-            off_B = k_off;
-        }
-        const uint32_t st_A = smem_A_base + static_cast<uint32_t>(stage * kBigStageABytes);
-        const uint32_t st_B = smem_B_base + static_cast<uint32_t>(stage * kBigStageBBytes);
-        cp_async_cg_16(st_A + smem_wr0, A_row0_base + off_A);
-        cp_async_cg_16(st_A + smem_wr1, A_row1_base + off_A);
-        cp_async_cg_16(st_B + smem_wr0, B_row0_base + off_B);
-        cp_async_cg_16(st_B + smem_wr1, B_row1_base + off_B);
-        cp_async_cg_16(st_B + smem_wr2, B_row2_base + off_B);
-        cp_async_cg_16(st_B + smem_wr3, B_row3_base + off_B);
+    auto issue_stage_loads = [&](const int8_t* pA, const int8_t* pB, uint32_t st_A, uint32_t st_B) {
+        cp_async_cg_16(st_A + smem_wr0, pA);
+        cp_async_cg_16(st_A + smem_wr0 + 4096u, pA + kRow64Bytes);
+        cp_async_cg_16(st_B + smem_wr0, pB);
+        cp_async_cg_16(st_B + smem_wr0 + 4096u, pB + kRow64Bytes);
+        cp_async_cg_16(st_B + smem_wr0 + 8192u, pB + 2 * kRow64Bytes);
+        cp_async_cg_16(st_B + smem_wr0 + 12288u, pB + 3 * kRow64Bytes);
         cp_async_commit();
     };
 
-    /* 4 (mi, stride 32) x 4 (ni_pair, stride 64 -> two stride-32 cols) x 8 int32 = 128 cells
-     * belonging exclusively to THIS thread's 8x16 BzMiner scattered hash tile! */
+    const size_t odd_step_A = StepMajor ? (step_plane_A - kCtaK) : static_cast<size_t>(kCtaK);
+    const size_t odd_step_B = StepMajor ? (step_plane_B - kCtaK) : static_cast<size_t>(kCtaK);
+
     int32_t acc[4][4][8];
     #pragma unroll
     for (int mi = 0; mi < 4; ++mi)
@@ -464,67 +448,38 @@ void fused_gemm_128x256_scattered_kernel(
             for (int r = 0; r < 8; ++r)
                 acc[mi][ni][r] = 0;
 
-    /* 16-register circular-shift jackpot state (zero dynamic indexing, zero spills). */
     uint32_t jp_w[16] = {0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u,
                          0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
 
-    /* ldmatrix offsets for scattered stride-32 A and B panels:
-     * A[mi]: rows warp_m*16 + mi*32 + (0..15)
-     * B[ni]: pairs (warp_n*8 + (2*ni)*32 + 0..7) and (warp_n*8 + (2*ni+1)*32 + 0..7) */
-    uint32_t ldm_A_off[4];
-    uint32_t ldm_B_off[4];
-    {
-        const int a_c16 = lane_id >> 4;
-        #pragma unroll
-        for (int mi = 0; mi < 4; ++mi) {
-            const int a_row = warp_m * 16 + mi * 32 + (lane_id & 15);
-            ldm_A_off[mi] = smem_swizzle_offset(a_row, a_c16);
-        }
-        const int b_c16 = (lane_id >> 3) & 1;
-        const int b_half_off = (lane_id >> 4) ? 32 : 0; /* +32 stride between pair halves */
-        const int b_lane7 = lane_id & 7;
-        #pragma unroll
-        for (int ni = 0; ni < 4; ++ni) {
-            const int b_row = warp_n * 8 + ni * 64 + b_half_off + b_lane7;
-            ldm_B_off[ni] = smem_swizzle_offset(b_row, b_c16);
-        }
-    }
+    /* Row strides +32 (A) and +64 (B) preserve ((row >> 1) & 3), so ldm_A_off[mi]
+     * and ldm_B_off[ni] are base + mi*2048 and base + ni*4096 (saves 6 registers!). */
+    const uint32_t ldm_A0 = smem_swizzle_offset(warp_m * 16 + (lane_id & 15), lane_id >> 4);
+    const uint32_t ldm_B0 = smem_swizzle_offset(
+        warp_n * 8 + ((lane_id >> 4) ? 32 : 0) + (lane_id & 7), (lane_id >> 3) & 1);
 
-    constexpr int kTotalTiles = K_DIM / kCtaK; /* 64 */
     constexpr int kMilestones = K_DIM / R_RANK; /* 32 */
 
-    /* Prologue: prime kBigStages - 1 = 3 stages. */
-    load_stage(0, 0);
-    load_stage(1, 1);
-    load_stage(2, 2);
+    issue_stage_loads(ptr_A, ptr_B,
+                      smem_A_base + 0u * static_cast<uint32_t>(kBigStageABytes),
+                      smem_B_base + 0u * static_cast<uint32_t>(kBigStageBBytes));
+    ptr_A += kCtaK; ptr_B += kCtaK;
+    issue_stage_loads(ptr_A, ptr_B,
+                      smem_A_base + 1u * static_cast<uint32_t>(kBigStageABytes),
+                      smem_B_base + 1u * static_cast<uint32_t>(kBigStageBBytes));
+    ptr_A += odd_step_A; ptr_B += odd_step_B;
+    issue_stage_loads(ptr_A, ptr_B,
+                      smem_A_base + 2u * static_cast<uint32_t>(kBigStageABytes),
+                      smem_B_base + 2u * static_cast<uint32_t>(kBigStageBBytes));
+    ptr_A += kCtaK; ptr_B += kCtaK;
 
-    int smem_read = 0;
-    int smem_write = 3;
-
-    auto run_k_tile = [&](int k_tile) {
+    auto run_k_tile = [&](int rd_stage, int wr_stage, bool do_load, bool next_is_odd) {
         cp_async_wait<kBigStages - 2>();
         __syncthreads();
 
-        const uint32_t a_rd_base = smem_A_base + static_cast<uint32_t>(smem_read * kBigStageABytes);
-        const uint32_t b_rd_base = smem_B_base + static_cast<uint32_t>(smem_read * kBigStageBBytes);
-
-        const int next_tile = k_tile + (kBigStages - 1);
-        const bool do_load = (next_tile < kTotalTiles);
-        size_t next_off_A = 0, next_off_B = 0;
-        if (do_load) {
-            if constexpr (StepMajor) {
-                const size_t s = static_cast<size_t>(next_tile >> 1);
-                const size_t k_in = static_cast<size_t>((next_tile & 1) * kCtaK);
-                next_off_A = s * step_plane_A + k_in;
-                next_off_B = s * step_plane_B + k_in;
-            } else {
-                const size_t k_off = static_cast<size_t>(next_tile) * kCtaK;
-                next_off_A = k_off;
-                next_off_B = k_off;
-            }
-        }
-        const uint32_t wr_A = smem_A_base + static_cast<uint32_t>(smem_write * kBigStageABytes);
-        const uint32_t wr_B = smem_B_base + static_cast<uint32_t>(smem_write * kBigStageBBytes);
+        const uint32_t a_rd_base = smem_A_base + static_cast<uint32_t>(rd_stage * kBigStageABytes);
+        const uint32_t b_rd_base = smem_B_base + static_cast<uint32_t>(rd_stage * kBigStageBBytes);
+        const uint32_t wr_A = smem_A_base + static_cast<uint32_t>(wr_stage * kBigStageABytes);
+        const uint32_t wr_B = smem_B_base + static_cast<uint32_t>(wr_stage * kBigStageBBytes);
 
         uint32_t a_frag[4][4];
         uint32_t b_frag[2][4];
@@ -532,14 +487,16 @@ void fused_gemm_128x256_scattered_kernel(
         #pragma unroll
         for (int mi = 0; mi < 4; ++mi) {
             ldmatrix_x4(a_frag[mi][0], a_frag[mi][1], a_frag[mi][2], a_frag[mi][3],
-                        a_rd_base + ldm_A_off[mi]);
+                        a_rd_base + ldm_A0 + static_cast<uint32_t>(mi) * 2048u);
         }
         ldmatrix_x4(b_frag[0][0], b_frag[0][1], b_frag[0][2], b_frag[0][3],
-                    b_rd_base + ldm_B_off[0]);
+                    b_rd_base + ldm_B0);
 
         #pragma unroll
         for (int kk = 0; kk < 2; ++kk) {
-            const uint32_t k_xor = kk ? 32u : 0u;
+            const uint32_t a_k0 = ldm_A0 ^ (kk ? 32u : 0u);
+            const uint32_t b_k0 = ldm_B0 ^ (kk ? 32u : 0u);
+            (void)a_k0;
             #pragma unroll
             for (int ni = 0; ni < 4; ++ni) {
                 const int cur = ni & 1;
@@ -547,24 +504,24 @@ void fused_gemm_128x256_scattered_kernel(
                 if (ni < 3) {
                     ldmatrix_x4(b_frag[nxt][0], b_frag[nxt][1],
                                 b_frag[nxt][2], b_frag[nxt][3],
-                                b_rd_base + (ldm_B_off[ni + 1] ^ k_xor));
+                                b_rd_base + b_k0 + static_cast<uint32_t>(ni + 1) * 4096u);
                 } else if (kk == 0) {
                     ldmatrix_x4(b_frag[0][0], b_frag[0][1],
                                 b_frag[0][2], b_frag[0][3],
-                                b_rd_base + (ldm_B_off[0] ^ 32u));
+                                b_rd_base + (ldm_B0 ^ 32u));
                 }
 
                 if (kk == 0) {
                     if (ni == 0 && do_load) {
-                        cp_async_cg_16(wr_A + smem_wr0, A_row0_base + next_off_A);
-                        cp_async_cg_16(wr_A + smem_wr1, A_row1_base + next_off_A);
+                        cp_async_cg_16(wr_A + smem_wr0, ptr_A);
+                        cp_async_cg_16(wr_A + smem_wr0 + 4096u, ptr_A + kRow64Bytes);
                     } else if (ni == 1 && do_load) {
-                        cp_async_cg_16(wr_B + smem_wr0, B_row0_base + next_off_B);
-                        cp_async_cg_16(wr_B + smem_wr1, B_row1_base + next_off_B);
+                        cp_async_cg_16(wr_B + smem_wr0, ptr_B);
+                        cp_async_cg_16(wr_B + smem_wr0 + 4096u, ptr_B + kRow64Bytes);
                     } else if (ni == 2) {
                         if (do_load) {
-                            cp_async_cg_16(wr_B + smem_wr2, B_row2_base + next_off_B);
-                            cp_async_cg_16(wr_B + smem_wr3, B_row3_base + next_off_B);
+                            cp_async_cg_16(wr_B + smem_wr0 + 8192u, ptr_B + 2 * kRow64Bytes);
+                            cp_async_cg_16(wr_B + smem_wr0 + 12288u, ptr_B + 3 * kRow64Bytes);
                         }
                         cp_async_commit();
                     }
@@ -585,41 +542,63 @@ void fused_gemm_128x256_scattered_kernel(
                     if (kk == 0 && ni == 3) {
                         ldmatrix_x4(a_frag[mi][0], a_frag[mi][1],
                                     a_frag[mi][2], a_frag[mi][3],
-                                    a_rd_base + (ldm_A_off[mi] ^ 32u));
+                                    a_rd_base + (ldm_A0 ^ 32u) + static_cast<uint32_t>(mi) * 2048u);
                     }
                 }
             }
         }
 
-        smem_read = (smem_read + 1) & 3;
-        smem_write = (smem_write + 1) & 3;
+        if (do_load) {
+            if (next_is_odd) {
+                ptr_A += odd_step_A;
+                ptr_B += odd_step_B;
+            } else {
+                ptr_A += kCtaK;
+                ptr_B += kCtaK;
+            }
+        }
     };
 
-    for (int ms = 0; ms < kMilestones; ++ms) {
-        run_k_tile(ms * 2);
-        run_k_tile(ms * 2 + 1);
-
-        /* Pure thread-local 128-element XOR (ZERO warp shuffles!). */
+    auto fold_milestone = [&]() {
         uint32_t x0 = 0u, x1 = 0u, x2 = 0u, x3 = 0u;
         #pragma unroll
         for (int mi = 0; mi < 4; ++mi) {
             #pragma unroll
             for (int ni = 0; ni < 4; ++ni) {
-                x0 ^= static_cast<uint32_t>(acc[mi][ni][0]) ^ static_cast<uint32_t>(acc[mi][ni][4]);
-                x1 ^= static_cast<uint32_t>(acc[mi][ni][1]) ^ static_cast<uint32_t>(acc[mi][ni][5]);
-                x2 ^= static_cast<uint32_t>(acc[mi][ni][2]) ^ static_cast<uint32_t>(acc[mi][ni][6]);
-                x3 ^= static_cast<uint32_t>(acc[mi][ni][3]) ^ static_cast<uint32_t>(acc[mi][ni][7]);
+                x0 = (x0 ^ static_cast<uint32_t>(acc[mi][ni][0])) ^ static_cast<uint32_t>(acc[mi][ni][4]);
+                x1 = (x1 ^ static_cast<uint32_t>(acc[mi][ni][1])) ^ static_cast<uint32_t>(acc[mi][ni][5]);
+                x2 = (x2 ^ static_cast<uint32_t>(acc[mi][ni][2])) ^ static_cast<uint32_t>(acc[mi][ni][6]);
+                x3 = (x3 ^ static_cast<uint32_t>(acc[mi][ni][3])) ^ static_cast<uint32_t>(acc[mi][ni][7]);
             }
         }
         const uint32_t xv = (x0 ^ x1) ^ (x2 ^ x3);
 
-        /* Circular-shift fold: after 32 milestones, jp_w[0..15] is in exact order 0..15. */
         const uint32_t folded = rotl32(jp_w[0], 13) ^ xv;
         jp_w[0]  = jp_w[1];  jp_w[1]  = jp_w[2];  jp_w[2]  = jp_w[3];  jp_w[3]  = jp_w[4];
         jp_w[4]  = jp_w[5];  jp_w[5]  = jp_w[6];  jp_w[6]  = jp_w[7];  jp_w[7]  = jp_w[8];
         jp_w[8]  = jp_w[9];  jp_w[9]  = jp_w[10]; jp_w[10] = jp_w[11]; jp_w[11] = jp_w[12];
         jp_w[12] = jp_w[13]; jp_w[13] = jp_w[14]; jp_w[14] = jp_w[15]; jp_w[15] = folded;
+    };
+
+    /* 15 full 2-milestone (4 k_tile = exact 4-stage period) iterations: ms = 0..29 (k_tile = 0..59).
+     * Every load in this loop is unconditionally in-bounds (next_tile <= 62 < 64)! */
+    for (int pair = 0; pair < (kMilestones / 2) - 1; ++pair) {
+        run_k_tile(0, 3, true, true);   /* next_tile is odd -> advance by odd_step */
+        run_k_tile(1, 0, true, false);  /* next_tile is even -> advance by +64 */
+        fold_milestone();
+        run_k_tile(2, 1, true, true);   /* next_tile is odd */
+        run_k_tile(3, 2, true, false);  /* next_tile is even */
+        fold_milestone();
     }
+
+    /* Final 2-milestone epilogue: ms = 30..31 (k_tile = 60..63).
+     * Only k_tile = 60 loads next_tile = 63; k_tile = 61, 62, 63 issue empty commits. */
+    run_k_tile(0, 3, true, true);   /* loads k_tile = 63 */
+    run_k_tile(1, 0, false, false);
+    fold_milestone();
+    run_k_tile(2, 1, false, false);
+    run_k_tile(3, 2, false, false);
+    fold_milestone();
 
     cp_async_wait<0>();
 
