@@ -203,6 +203,8 @@ static int pp_clamp_col_period_batch(int batch)
 
 static int pp_batch_hash_tiles(int row_batch_count, int col_batch_count)
 {
+    if(g_cutlass_fused)
+        return (int)cp_cutlass_tiles_per_batch(row_batch_count, col_batch_count);
     return row_batch_count * col_batch_count * PP_TILES_PER_PERIOD;
 }
 

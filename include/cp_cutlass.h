@@ -8,8 +8,14 @@
 extern "C" {
 #endif
 
-/* Returns 0 if CUTLASS fused GEMM can run on the current device. */
+/* Returns non-zero if fused GEMM (Pascal SIMT or Ampere SM80+ TensorOp) can run on dev. */
 int cp_cutlass_device_ok(int dev);
+
+/* Returns non-zero if dev uses the Ampere SM80+ INT8 Tensor Core 16x16 fused kernel. */
+int cp_cutlass_is_sm80(int dev);
+
+/* Returns non-zero if the active CUDA device uses the SM80+ 16x16 fused kernel. */
+int cp_cutlass_active_sm80(void);
 
 /* Fused GEMM + in-register milestone XOR for one period batch panel.
  * Panel covers row_batch x col_batch CTAs of 128x128 (Case 10 / MMA lane).

@@ -4,6 +4,9 @@
  */
 
 #include "cp_noise.h"
+#if defined(CP_ENABLE_CUDA) && CP_ENABLE_CUDA
+#include "cp_cutlass.h"
+#endif
 #include "cp_job_ctrl.h"
 #include "blake3.h"
 #include "blake3_impl.h"
@@ -134,8 +137,13 @@ void pearl_set_cutlass_fused(int on){
 }
 
 static const uint8_t* pearl_active_mining_config(void){
-    if(g_pearl_cutlass_fused)
+    if(g_pearl_cutlass_fused) {
+#if defined(CP_ENABLE_CUDA) && CP_ENABLE_CUDA
+        if(cp_cutlass_active_sm80())
+            return PEARL_CONTIGUOUS_16x16_CONFIG;
+#endif
         return PEARL_CUTLASS_CONFIG;
+    }
     if(g_pearl_contiguous_tiles) {
         if(g_pearl_contiguous_tile_mr == 4 && g_pearl_contiguous_tile_w == 8)
             return PEARL_CONTIGUOUS_4x8_CONFIG;

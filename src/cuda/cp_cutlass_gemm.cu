@@ -3,6 +3,7 @@
 
 #include "cp_cutlass_gemm_types.h"
 #include "cp_cutlass_layout.h"
+#include "cp_sm80_fused_gemm.cuh"
 
 #include <cuda_runtime.h>
 #include <stdio.h>
@@ -22,21 +23,55 @@ static cp_cutlass::FusedMilestoneGemmOp<cp_cutlass::Gemm128x128StepMajor>
 static cp_cutlass::FusedMilestoneGemmOp<cp_cutlass::Gemm128x128RowMajor>
     g_fused_row_major;
 
+static int g_cutlass_sm80_cached = -1;
+
+int cp_cutlass_is_sm80(int dev)
+{
+  cudaDeviceProp prop;
+  if (cudaGetDeviceProperties(&prop, dev) != cudaSuccess) {
+    return 0;
+  }
+  return prop.major >= 8 ? 1 : 0;
+}
+
+int cp_cutlass_active_sm80(void)
+{
+  if (g_cutlass_sm80_cached < 0) {
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) {
+      dev = 0;
+    }
+    g_cutlass_sm80_cached = cp_cutlass_is_sm80(dev);
+  }
+  return g_cutlass_sm80_cached;
+}
+
 int cp_cutlass_device_ok(int dev)
 {
   cudaDeviceProp prop;
   if (cudaGetDeviceProperties(&prop, dev) != cudaSuccess) {
     return 0;
   }
+  if (prop.major >= 8) {
+    g_cutlass_sm80_cached = 1;
+    return 1;
+  }
   /* SIMT int8 DP4A path targets Pascal (sm_61) and similar pre-TensorCore GPUs. */
-  return prop.major < 7 || (prop.major == 7 && prop.minor <= 5);
+  if (prop.major < 7 || (prop.major == 7 && prop.minor <= 5)) {
+    g_cutlass_sm80_cached = 0;
+    return 1;
+  }
+  return 0;
 }
 
 size_t cp_cutlass_tiles_per_batch(int row_batch_count, int col_batch_count)
 {
+  const size_t tiles_per_cta = cp_cutlass_active_sm80()
+      ? static_cast<size_t>(cp_sm80::kTilesPerCta)
+      : static_cast<size_t>(MmaLaneTile128x128::kThreadsPerCta);
   return static_cast<size_t>(row_batch_count) *
          static_cast<size_t>(col_batch_count) *
-         static_cast<size_t>(MmaLaneTile128x128::kThreadsPerCta);
+         tiles_per_cta;
 }
 
 size_t cp_cutlass_tile_xor_bytes(int row_batch_count, int col_batch_count)
@@ -70,6 +105,12 @@ int cp_cutlass_period_batch(
   } else {
     d_A = d_Ap + (size_t)row_period0 * CP_CUTLASS_CTA_M * K_DIM;
     d_B = d_BpT + (size_t)col_period0 * CP_CUTLASS_CTA_N * K_DIM;
+  }
+
+  if (cp_cutlass_is_sm80(dev)) {
+    g_cutlass_sm80_cached = 1;
+    return cp_sm80::launch_period_batch(
+        d_A, d_B, m, n, row_batch_count, col_batch_count, step_major, jackpot);
   }
 
   cutlass::Status st = cutlass::Status::kErrorInternal;

@@ -1,4 +1,7 @@
 #include "cp_backend_setup.h"
+#if defined(CP_ENABLE_CUDA) && CP_ENABLE_CUDA
+#include "cp_cutlass.h"
+#endif
 #include "cp_algo.h"
 #include "cp_config.h"
 #include "cp_fee.h"
@@ -300,6 +303,10 @@ void cp_print_pearl_mode(const CpOptions* o)
     int row_parts = cp_pp_num_row_parts(g_m_active, contiguous);
     int col_parts = cp_pp_num_col_parts(g_n_active, contiguous);
     const char *tile_layout_name =
+#if defined(CP_ENABLE_CUDA) && CP_ENABLE_CUDA
+        (o->cutlass_fused && cp_cutlass_active_sm80())
+            ? "Ampere SM80+ TensorOp fused 16x16 (128x128 CTA)" :
+#endif
         o->cutlass_fused ? "CUTLASS MMA lane 8x8 interleaved (128x128 CTA)"
         : (tile_layout == CP_TILE_LAYOUT_CONTIGUOUS_16x16) ? "contiguous 16x16 blocks"
         : (tile_layout == CP_TILE_LAYOUT_CONTIGUOUS_4x64) ? "contiguous 4x64 blocks"
@@ -387,8 +394,16 @@ void cp_print_pearl_mode(const CpOptions* o)
         printf("[mode] noisy A and B built and packed on the host\n");
     } else if(cp_worker_backend_id() == CP_BACKEND_CUDA){
         if(o->cutlass_fused){
-            printf("[mode] proof rows/cols: 8 A + 8 B^T (interleaved 4x4)\n");
-            printf("[mode] scan: CUTLASS Case 10 fused GEMM + inline XOR jackpot\n");
+#if defined(CP_ENABLE_CUDA) && CP_ENABLE_CUDA
+            if(cp_cutlass_active_sm80()){
+                printf("[mode] proof rows/cols: 16 A + 16 B^T (contiguous 16x16)\n");
+                printf("[mode] scan: Ampere SM80+ INT8 Tensor Core fused GEMM + inline XOR jackpot\n");
+            } else
+#endif
+            {
+                printf("[mode] proof rows/cols: 8 A + 8 B^T (interleaved 4x4)\n");
+                printf("[mode] scan: CUTLASS Case 10 fused GEMM + inline XOR jackpot\n");
+            }
         } else {
             printf("[mode] scan: %s\n",
                    (contiguous || o->no_period_gemm) ? "per-tile kernel"

@@ -1,4 +1,7 @@
 #include "cp_worker.h"
+#if defined(CP_ENABLE_CUDA) && CP_ENABLE_CUDA
+#include "cp_cutlass.h"
+#endif
 #include "cp_noise.h"
 #include "cp_proof.h"
 #include "cp_state.h"
@@ -874,7 +877,13 @@ extern "C" int cp_worker_default_tile_layout(void)
 
 extern "C" int cp_worker_proof_tile_layout(void)
 {
-    return g_cutlass_fused ? CP_TILE_LAYOUT_CUTLASS : cp_worker_default_tile_layout();
+    if(g_cutlass_fused) {
+#if defined(CP_ENABLE_CUDA) && CP_ENABLE_CUDA
+        if(cp_cutlass_active_sm80()) return CP_TILE_LAYOUT_CONTIGUOUS_16x16;
+#endif
+        return CP_TILE_LAYOUT_CUTLASS;
+    }
+    return cp_worker_default_tile_layout();
 }
 
 extern "C" int cp_worker_mine_attempt(

@@ -1,4 +1,7 @@
 #include "cp_util.h"
+#if defined(CP_ENABLE_CUDA) && CP_ENABLE_CUDA
+#include "cp_cutlass.h"
+#endif
 #include "cp_config.h"
 #include "cp_state.h"
 #include "cp_platform.h"
@@ -323,14 +326,24 @@ void cp_pp_set_hash_tile(int h, int w)
 
 static int cp_active_hash_h(void)
 {
-    if(g_cutlass_fused) return CP_CUTLASS_HASH_H;
+    if(g_cutlass_fused) {
+#if defined(CP_ENABLE_CUDA) && CP_ENABLE_CUDA
+        if(cp_cutlass_active_sm80()) return 16;
+#endif
+        return CP_CUTLASS_HASH_H;
+    }
     if(g_pp_hash_h_override > 0) return g_pp_hash_h_override;
     return PP_HASH_H;
 }
 
 static int cp_active_hash_w(void)
 {
-    if(g_cutlass_fused) return CP_CUTLASS_HASH_W;
+    if(g_cutlass_fused) {
+#if defined(CP_ENABLE_CUDA) && CP_ENABLE_CUDA
+        if(cp_cutlass_active_sm80()) return 16;
+#endif
+        return CP_CUTLASS_HASH_W;
+    }
     if(g_pp_hash_w_override > 0) return g_pp_hash_w_override;
     return PP_HASH_W;
 }
@@ -502,14 +515,14 @@ int cp_send_json(int sock, const char* json)
 
 int cp_pp_num_row_parts(int m, int contiguous)
 {
-    if(g_cutlass_fused) return m / CP_CUTLASS_HASH_H;
+    if(g_cutlass_fused) return m / cp_active_hash_h();
     if(contiguous) return m / cp_active_hash_h();
     return (m / 128) * 16;
 }
 
 int cp_pp_num_col_parts(int n, int contiguous)
 {
-    if(g_cutlass_fused) return n / CP_CUTLASS_HASH_W;
+    if(g_cutlass_fused) return n / cp_active_hash_w();
     if(contiguous) return n / cp_active_hash_w();
     return (n / 256) * 16;
 }
