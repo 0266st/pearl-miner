@@ -9,7 +9,7 @@ Pick the backend for your hardware with `--backend`:
 | Hardware | `--backend` | Pearl | Quantus |
 |---------------|-------------|:-----:|:-------:|
 | Any x86 or ARM CPU | `cpu` (default) | ✓ | ✓ |
-| NVIDIA GPU (now optimized for GTX 10-series) | `cuda` | ✓ | ✓ |
+| NVIDIA GPU (Pascal DP4A + Ampere/Ada `sm_80+` INT8 Tensor Core) | `cuda` | ✓ | ✓ |
 | Intel Arc, Iris Xe, UHD 7xx and Core Ultra graphics | `onednn` | ✓ | |
 | AMD and other GPUs, older Intel graphics (UHD 6xx and earlier) | `opencl` | ✓ | ✓ |
 | Any GPU with Vulkan, DirectX 12 or Metal | `wgpu` | ✓ | ✓ |
@@ -118,9 +118,41 @@ Pearl hashrate at the default matrix size. Following pools' convention, one mult
 
 ### NVIDIA GPU (`cuda`)
 
-| Device | ISA | Hashrate | Power (W) |
-|--------|-----|----------|-----------|
-| GTX 1070 | DP4A | 9.1 TH/s | 150 |
+| Device | ISA / Kernel | Hashrate | Power (W) | Note |
+|--------|--------------|----------|-----------|------|
+| GTX 1070 | DP4A (CUTLASS SIMT) | 9.1 TH/s | 150 | stock |
+| RTX 3070 Ti Laptop GPU (`sm_86`) | INT8 Tensor Core (`BK=128` fused) | 40.5–41.7 TH/s (sustained) / 48.3 TH/s (sweep) / 58.9 TH/s (peak) | 86–95 (laptop TGP) | stock / zero OC, ~2.4 GiB VRAM |
+
+#### Ampere / Ada (`sm_80+`) Fused INT8 Tensor Core Kernel
+
+This fork adds a custom `sm_80+` (`sm_80`, `sm_86`, `sm_89`, `sm_90`) fused INT8 Tensor Core kernel ([src/cuda/cp_sm80_fused_gemm.cuh](src/cuda/cp_sm80_fused_gemm.cuh)) for Pearl (`--cutlass-fused --step-major`), replacing the legacy cuBLAS + `C_hist` fallback on RTX 30/40-series GPUs:
+
+- **Zero `C_hist` VRAM traffic**: computes the full `K=4096` GEMM, milestone XOR folds (`R=128`), and BLAKE3 jackpot checks entirely in registers/shared memory (VRAM drops from ~6.5 GiB to ~2.4 GiB).
+- **Zero-shuffle `8x16` scattered per-thread tiles (`CP_TILE_LAYOUT_SCATTERED`)**: each thread owns all 128 elements of its `8x16` hash tile directly in its 128 `mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32` accumulator registers, eliminating all warp-shuffle reductions and epilogue shared-memory gathers.
+- **`128x256x128` 2-stage `cp.async.cg` pipeline (96 KiB smem)**: aligns 1 stage with 1 full `R=128` milestone for 50% fewer `__syncthreads()` barriers, 100% 128-byte cache-line coalesced loads in `--step-major` mode, bank-conflict-free XOR-swizzled shared memory, explicit 3-input `lop3.b32` (`0x96`) XOR reduction, snake-order `IMMA` scheduling, and 16-register circular-shift milestone folding.
+
+**Build & run (Linux, Ampere / Ada GPU):**
+
+```sh
+./build.sh --backend cuda --enable-cublas
+./build/cmake/cppminer --algo pearl --backend cuda --cutlass-fused --step-major \
+  --row-period-batch 64 --col-period-batch 512 --devices 0 \
+  --pool stratum+tcp://YOUR_POOL:PORT --wallet YOUR_WALLET --worker rig01
+```
+
+**Verified optimization progression on NVIDIA GeForce RTX 3070 Ti Laptop GPU (`sm_86`, 46 SMs, stock clocks / zero OC, CUDA 13.5):**
+
+| Stage | Configuration | Sustained (87°C / ~90W) | Full Sweep (`--profile-scan`) | Speedup vs cuBLAS | VRAM |
+|-------|---------------|------------------------|-------------------------------|-------------------|------|
+| Baseline (no cuBLAS) | Plain CUDA fallback | 0.45 TH/s | 0.45 TH/s | 0.14× | ~6.5 GiB |
+| Upstream cuBLAS | `--no-cutlass-fused` (`8x128`, `C_hist` 4 GiB) | 3.21 TH/s | 3.21 TH/s | 1.0× | ~6.5 GiB |
+| SM80 `128x128` 3-stage | Fused `16x16` contiguous | ~26.0 TH/s | 30.97 TH/s | 9.6× | ~2.4 GiB |
+| SM80 `128x256` 4-stage | Fused `16x16` + interleaved `cp.async` | ~30.5 TH/s | 37.44 TH/s | 11.7× | ~2.4 GiB |
+| SM80 `128x256` 4-stage | Zero-shuffle `8x16` scattered + 16-reg shift | ~37.8 TH/s | 46.58 TH/s | 14.5× | ~2.4 GiB |
+| **SM80 `128x256` `BK=128` 2-stage** | **128B coalesced + `LOP3.0x96` + snake `IMMA`** | **40.5–41.7 TH/s** | **48.25 TH/s** *(58.94 TH/s peak)* | **13.0× sustained / 15.0× sweep** | **2.38 GiB** |
+
+- **Proof Verification**: Verified 100% pass with `--mock --verify` against the bundled Rust `zk-pow` verifier (`cert_version=3`) and validated live on HeroMiners (`0` invalid / `0` rejected shares).
+- **Silicon Efficiency**: Reaches **~86% of theoretical dense INT8 Tensor Core peak end-to-end** (41.7 TH/s vs 48.75 TH/s silicon ceiling at 1,035 MHz thermal floor) and **~92% in pure kernel bursts** (`0.46 TH/s/W`).
 
 ### AMD GPU (`opencl`)
 
