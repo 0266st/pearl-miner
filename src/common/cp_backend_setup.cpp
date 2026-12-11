@@ -305,7 +305,7 @@ void cp_print_pearl_mode(const CpOptions* o)
     const char *tile_layout_name =
 #if defined(CP_ENABLE_CUDA) && CP_ENABLE_CUDA
         (o->cutlass_fused && cp_cutlass_active_sm80())
-            ? "Ampere SM80+ TensorOp fused 16x16 (128x128 CTA)" :
+            ? "Ampere/Ada SM80+ TensorOp fused 8x16 scattered (128x256 CTA, zero-shuffle)" :
 #endif
         o->cutlass_fused ? "CUTLASS MMA lane 8x8 interleaved (128x128 CTA)"
         : (tile_layout == CP_TILE_LAYOUT_CONTIGUOUS_16x16) ? "contiguous 16x16 blocks"
@@ -396,8 +396,8 @@ void cp_print_pearl_mode(const CpOptions* o)
         if(o->cutlass_fused){
 #if defined(CP_ENABLE_CUDA) && CP_ENABLE_CUDA
             if(cp_cutlass_active_sm80()){
-                printf("[mode] proof rows/cols: 16 A + 16 B^T (contiguous 16x16)\n");
-                printf("[mode] scan: Ampere SM80+ INT8 Tensor Core fused GEMM + inline XOR jackpot\n");
+                printf("[mode] proof rows/cols: 8 A + 16 B^T (BzMiner scattered 8x16, zero-shuffle)\n");
+                printf("[mode] scan: Ampere/Ada SM80+ INT8 Tensor Core fused GEMM + inline XOR jackpot\n");
             } else
 #endif
             {

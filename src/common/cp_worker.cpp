@@ -879,7 +879,7 @@ extern "C" int cp_worker_proof_tile_layout(void)
 {
     if(g_cutlass_fused) {
 #if defined(CP_ENABLE_CUDA) && CP_ENABLE_CUDA
-        if(cp_cutlass_active_sm80()) return CP_TILE_LAYOUT_CONTIGUOUS_16x16;
+        if(cp_cutlass_active_sm80()) return CP_TILE_LAYOUT_SCATTERED;
 #endif
         return CP_TILE_LAYOUT_CUTLASS;
     }

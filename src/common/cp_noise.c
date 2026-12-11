@@ -140,7 +140,7 @@ static const uint8_t* pearl_active_mining_config(void){
     if(g_pearl_cutlass_fused) {
 #if defined(CP_ENABLE_CUDA) && CP_ENABLE_CUDA
         if(cp_cutlass_active_sm80())
-            return PEARL_CONTIGUOUS_16x16_CONFIG;
+            return PEARL_SCATTERED_CONFIG;
 #endif
         return PEARL_CUTLASS_CONFIG;
     }

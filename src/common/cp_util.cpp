@@ -328,7 +328,7 @@ static int cp_active_hash_h(void)
 {
     if(g_cutlass_fused) {
 #if defined(CP_ENABLE_CUDA) && CP_ENABLE_CUDA
-        if(cp_cutlass_active_sm80()) return 16;
+        if(cp_cutlass_active_sm80()) return 8;
 #endif
         return CP_CUTLASS_HASH_H;
     }
